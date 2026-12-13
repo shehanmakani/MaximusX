@@ -1,3 +1,6 @@
 autonomous_outputs/
-memory/
+memory/**
+!memory/*/
+!memory/*/.gitkeep
 __pycache__/
+.env
