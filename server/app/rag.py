@@ -11,7 +11,7 @@ Collections:
 
 Run modes:
   python -m app.rag ingest       → one-shot full ingest
-  python -m app.rag watch        → filesystem watch + incremental ingest
+  python -m app.rag nightly      → ingest now, then once a day at INGEST_HOUR (default 2 = 2 a.m.)
   python -m app.rag query "..."  → test a query
 """
 
@@ -28,7 +28,7 @@ from qdrant_client.models import (
     Distance, VectorParams, PointStruct, Filter, FieldCondition, MatchValue
 )
 from langchain_ollama import OllamaEmbeddings
-from langchain.text_splitter import RecursiveCharacterTextSplitter
+from langchain_text_splitters import RecursiveCharacterTextSplitter
 
 logger = logging.getLogger("context-membrane")
 
@@ -170,11 +170,12 @@ def search_context_membrane(query: str, collection: str = "default", top_k: int 
 
     try:
         query_vec = embeddings.embed_query(query)
-        results = client.search(
+        results = client.query_points(
             collection_name=collection_name,
-            query_vector=query_vec,
+            query=query_vec,
             limit=top_k,
-        )
+            with_payload=True,
+        ).points
 
         if not results:
             return f"No relevant context found for: {query}"
@@ -201,6 +202,20 @@ if __name__ == "__main__":
         n = run_full_ingest()
         print(f"Ingested {n} total chunks.")
 
+    elif cmd == "nightly":
+        import time
+        hour = int(os.getenv("INGEST_HOUR", "2"))
+        while True:
+            try:
+                print(f"Ingested {run_full_ingest()} total chunks.")
+            except Exception:
+                logger.exception("Nightly ingest failed")
+            now = datetime.now()
+            nxt = now.replace(hour=hour, minute=0, second=0, microsecond=0)
+            if nxt <= now:
+                nxt = nxt.fromtimestamp(nxt.timestamp() + 86400)
+            time.sleep((nxt - now).total_seconds())
+
     elif cmd == "query":
         q = " ".join(sys.argv[2:]) if len(sys.argv) > 2 else "chemical formulation"
         col = "default"
@@ -210,4 +225,4 @@ if __name__ == "__main__":
         print(result)
 
     else:
-        print("Usage: python -m app.rag [ingest|query <text>] [--chembiz]")
+        print("Usage: python -m app.rag [ingest|nightly|query <text>] [--chembiz]")

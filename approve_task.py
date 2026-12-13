@@ -8,13 +8,29 @@ from pathlib import Path
 
 
 OUTPUT_DIR = Path(__file__).resolve().parent / "autonomous_outputs"
-ALLOWED_COMMAND_PREFIXES = {
-    ("git", "status"),
-    ("git", "log"),
-}
+# Approved file writes may only land inside this folder, as Markdown or text.
+WRITE_ROOT = OUTPUT_DIR.resolve()
+WRITE_SUFFIXES = {".md", ".txt"}
+
+
+def _command_allowed(command: list[str]) -> bool:
+    """Only the exact read-only git shapes the planner stages.
+
+    Matching on a prefix is not safe: "git log" alone would also allow
+    "git log --output=/any/path", which writes a file.
+    """
+    if len(command) >= 3 and command[:2] == ["git", "-C"] and Path(command[2]).is_dir():
+        rest = command[3:]
+        if rest in (["status"], ["status", "--short"], ["status", "--porcelain"]):
+            return True
+        if len(rest) == 4 and rest[:3] == ["log", "--oneline", "-n"] and rest[3].isdigit() and 1 <= int(rest[3]) <= 50:
+            return True
+    return command in (["git", "status"], ["git", "status", "--short"])
 
 
 def _task_path(task_id: str) -> Path:
+    if not task_id.replace("-", "").replace("_", "").isalnum():
+        raise ValueError(f"Invalid task id: {task_id!r}")
     return OUTPUT_DIR / f"task_{task_id}.json"
 
 
@@ -28,11 +44,10 @@ def execute_staged_task(task_id: str) -> dict:
     result = {"task_id": task_id, "status": "approved_noop", "details": "No executable action attached."}
 
     if execution.get("type") == "command":
-        command = execution.get("command") or []
-        prefix = tuple(command[:2])
-        if prefix not in ALLOWED_COMMAND_PREFIXES:
+        command = [str(c) for c in (execution.get("command") or [])]
+        if not _command_allowed(command):
             raise ValueError(f"Command is not allowlisted: {shlex.join(command)}")
-        completed = subprocess.run(command, capture_output=True, text=True, check=False)
+        completed = subprocess.run(command, capture_output=True, text=True, check=False, timeout=60)
         result = {
             "task_id": task_id,
             "status": "approved_executed",
@@ -41,7 +56,10 @@ def execute_staged_task(task_id: str) -> dict:
             "stderr": completed.stderr.strip(),
         }
     elif execution.get("type") == "write_file":
-        target = Path(execution["path"])
+        raw = Path(execution["path"])
+        target = (raw if raw.is_absolute() else WRITE_ROOT / raw).resolve()
+        if not target.is_relative_to(WRITE_ROOT) or target.suffix not in WRITE_SUFFIXES:
+            raise ValueError(f"Write refused (must be .md/.txt inside {WRITE_ROOT}): {execution['path']}")
         target.parent.mkdir(parents=True, exist_ok=True)
         target.write_text(execution.get("content", ""), encoding="utf-8")
         result = {

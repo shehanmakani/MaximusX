@@ -69,7 +69,7 @@ Most "personal AI" setups are either:
 
 ## Prerequisites
 
-- **Jetson Orin Nano** running JetPack 6.4+
+- **Jetson Orin Nano** running JetPack 6.2.x
 - **NVMe SSD** strongly recommended (SD card I/O is the bottleneck for model loading)
 - **Raspberry Pi 5** (4GB or 8GB)
 - **Mac/Linux** laptop for OpenClaw gateway
@@ -84,8 +84,14 @@ Most "personal AI" setups are either:
 git clone https://github.com/shehanmakani/MaximusX
 cd MaximusX
 cp .env.example .env
-# Edit .env — set OPENCLAW_TOKEN, TELEGRAM_BOT_TOKEN, etc.
+# Edit .env. Required:
+#   MAXIMUS_API_KEY   → openssl rand -hex 32  (OpenClaw sends it as X-Maximus-Key)
+#   WEBUI_SECRET_KEY  → openssl rand -hex 32
+#   BIND_ADDR         → the Jetson's Tailscale IP, so only your devices can reach the API
+#   ALLOWED_USER_IDS  → your Telegram/Discord user IDs
 ```
+
+Put documents for the Context Membrane in `memory/notes`, `memory/emails`, `memory/web_clips`, `memory/chembiz` and `memory/intelliform`. They are ingested at startup and nightly at `INGEST_HOUR`.
 
 ### 2. Start the Jetson stack
 ```bash
@@ -113,7 +119,7 @@ task for approval instead of executing it blindly.
 
 ```bash
 python3 self_prompting_agent.py \
-  --profile "Shehan: founder, engineer, builder" \
+  --profile "Shehan: co-founder, engineer, builder" \
   --calendar sample_calendar.json \
   --repo .
 ```
@@ -144,7 +150,7 @@ python3 activity_logger.py --event-type meeting_prep --summary "Prepared archite
 2. Enter sleep mode before bed:
 ```bash
 python3 sleep_mode.py \
-  --profile "Shehan: founder, engineer, builder" \
+  --profile "Shehan: co-founder, engineer, builder" \
   --calendar sample_calendar.json \
   --repo . \
   --cycles 2
@@ -196,8 +202,8 @@ work that matches both current context and the user's style rather than blindly 
 | Layer | Technology |
 |---|---|
 | LLM inference | Ollama + llama3.2:3b (Jetson GPU) |
-| Agent orchestration | LangGraph + LangChain-core |
-| Vector DB | Qdrant v1.13.0 (arm64) |
+| Agent orchestration | LangGraph + LangChain (`create_agent` sub-agents) |
+| Vector DB | Qdrant v1.13 |
 | Messaging gateway | OpenClaw (self-hosted) |
 | Dashboard | Open WebUI |
 | Voice STT | faster-whisper (CTranslate2) |
@@ -208,10 +214,21 @@ work that matches both current context and the user's style rather than blindly 
 
 ---
 
- SSH Key Exchange: Ensure your Pi 5 can SSH into the Jetson without a password:
+ SSH Key Exchange: Ensure your Pi 5 can SSH into the Jetson without a password, and set `JETSON_SSH` in `.env`:
 ssh-copy-id shehan@192.168.1.100
 
- Ngrok Setup: On the Pi, run ngrok http 5000. Copy the URL into the Twilio Console under "Sandbox Settings" > "When a message comes in."
+ Ngrok Setup: On the Pi, run ngrok http 5000. Copy the URL into the Twilio Console under "Sandbox Settings" > "When a message comes in." Set `PUBLIC_WEBHOOK_URL` to that exact URL (ending in `/whatsapp`), plus `TWILIO_AUTH_TOKEN` and `ALLOWED_WHATSAPP_NUMBERS` in `.env`; the gateway rejects anything unsigned or from another number.
+
+## Security
+
+This agent can read your documents and act on your home and calendar, so it is locked down by default:
+
+- **Agent API** (`/chat`) requires the `X-Maximus-Key` header and only answers `ALLOWED_USER_IDS`. It will not start without `MAXIMUS_API_KEY`.
+- **Network:** Ollama and Qdrant listen on localhost only; the API and Open WebUI listen on `BIND_ADDR`. Reach them over Tailscale, never a public port.
+- **WhatsApp gateway** (`whatsapp_gateway.py`) is exposed through ngrok, so it verifies Twilio's request signature and only accepts `ALLOWED_WHATSAPP_NUMBERS`. It refuses to start without both.
+- **Approvals** (`approve_task.py`) run only exact read-only git commands and only write `.md`/`.txt` files inside `autonomous_outputs/`.
+- **OpenClaw** had serious advisories in 2026 (e.g. CVE-2026-25253 and malicious ClawHub skills). Run the latest release, keep DM/group allowlists and sandboxing on, install no third-party skills, and run `openclaw security audit --deep`.
+- **Documents are untrusted input.** Text inside an ingested email or PDF can look like an instruction. Keep side-effecting actions (locks, sending messages) behind your confirmation.
 
 ## Privacy Guarantee
 

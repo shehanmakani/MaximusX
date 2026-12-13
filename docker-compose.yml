@@ -1,25 +1,30 @@
-version: "3.8"
-
 # ═══════════════════════════════════════════════════════════
 #  Maximus-X Sentinel — Docker Compose
-#  Runs on: NVIDIA Jetson Orin Nano (JetPack 6.4+, ARM64)
+#  Runs on: NVIDIA Jetson Orin Nano (JetPack 6.x, ARM64)
+#
+#  Security defaults:
+#   - Ollama and Qdrant listen on localhost only.
+#   - The agent API and Open WebUI listen on BIND_ADDR. Set it to the
+#     Jetson's Tailscale (or LAN) IP so only your Mac can reach them.
+#     Never 0.0.0.0 on a network you don't control.
+#   - The agent API refuses to start without MAXIMUS_API_KEY.
 # ═══════════════════════════════════════════════════════════
 
 services:
 
   # ── Core LLM inference (Jetson-native, GPU-accel) ────────
   ollama:
-    image: dustynv/ollama:r36.4.0          # Jetson-optimized, replaces generic ollama:latest
+    image: dustynv/ollama:r36.4.0          # Jetson-optimized build
     runtime: nvidia
     restart: unless-stopped
     environment:
-      - OLLAMA_HOST=0.0.0.0
+      - OLLAMA_HOST=0.0.0.0                # inside the container network only
       - OLLAMA_MODELS=/ollama/models
     volumes:
       - ollama_data:/ollama/models
     ports:
-      - "11434:11434"
-    shm_size: "8gb"                        # Prevents OOM on model load
+      - "127.0.0.1:11434:11434"            # host-side scripts only
+    shm_size: "8gb"
     healthcheck:
       test: ["CMD", "curl", "-f", "http://localhost:11434/api/tags"]
       interval: 30s
@@ -28,17 +33,14 @@ services:
 
   # ── Vector DB / RAG / Context Membrane ───────────────────
   qdrant:
-    image: qdrant/qdrant:v1.13.0-arm64    # Updated from v1.3.0
+    image: qdrant/qdrant:v1.13.0           # multi-arch image (arm64 included)
     restart: unless-stopped
     ports:
-      - "6333:6333"
-      - "6334:6334"                        # gRPC port (faster bulk ingest)
+      - "127.0.0.1:6333:6333"
     volumes:
       - qdrant_data:/qdrant/storage
-    environment:
-      - QDRANT__SERVICE__GRPC_PORT=6334
     healthcheck:
-      test: ["CMD", "curl", "-f", "http://localhost:6333/healthz"]
+      test: ["CMD-SHELL", "bash -c ':> /dev/tcp/127.0.0.1/6333' || exit 1"]
       interval: 20s
       timeout: 5s
       retries: 3
@@ -50,24 +52,20 @@ services:
       dockerfile: Dockerfile.jetson
     restart: unless-stopped
     ports:
-      - "8000:8000"
+      - "${BIND_ADDR:-127.0.0.1}:8000:8000"
     environment:
       - VECTOR_DB_URL=http://qdrant:6333
       - MODEL_HOST=http://ollama:11434
       - OLLAMA_MODEL=${OLLAMA_MODEL:-llama3.2:3b}
+      - MAXIMUS_API_KEY=${MAXIMUS_API_KEY:?Set MAXIMUS_API_KEY in .env}
+      - ALLOWED_USER_IDS=${ALLOWED_USER_IDS:-}
+      - ALLOWED_ORIGINS=${ALLOWED_ORIGINS:-}
+      - OPENCLAW_URL=${OPENCLAW_URL:-}
       - HOME_ASSISTANT_URL=${HOME_ASSISTANT_URL:-}
       - HOME_ASSISTANT_TOKEN=${HOME_ASSISTANT_TOKEN:-}
       - GOOGLE_CALENDAR_CREDS=${GOOGLE_CALENDAR_CREDS:-}
-    deploy:
-      resources:
-        reservations:
-          devices:
-            - capabilities: [gpu]
-    runtime: nvidia
     volumes:
-      - ./server/models:/app/models
-      - ./server/skills:/app/skills        # OpenClaw skill definitions
-      - ./context_membrane:/app/memory     # Nightly ingested docs
+      - ./memory:/app/memory:ro            # Context Membrane source docs (read-only)
     depends_on:
       ollama:
         condition: service_healthy
@@ -75,36 +73,38 @@ services:
         condition: service_healthy
 
   # ── Open WebUI — Mac dashboard ────────────────────────────
-  # Access at: http://jetson-ip:3000
+  # Access at: http://<BIND_ADDR>:3000
   open-webui:
-    image: ghcr.io/open-webui/open-webui:cuda
+    image: ghcr.io/open-webui/open-webui:main
     restart: unless-stopped
     ports:
-      - "3000:8080"
+      - "${BIND_ADDR:-127.0.0.1}:3000:8080"
     environment:
       - OLLAMA_BASE_URL=http://ollama:11434
-      - WEBUI_SECRET_KEY=${WEBUI_SECRET_KEY:-change-me-in-env}
-      - DEFAULT_MODELS=llama3.2:3b
+      - WEBUI_SECRET_KEY=${WEBUI_SECRET_KEY:?Set WEBUI_SECRET_KEY in .env}
+      - DEFAULT_MODELS=${OLLAMA_MODEL:-llama3.2:3b}
     volumes:
       - open_webui_data:/app/backend/data
     depends_on:
       - ollama
 
-  # ── Context Membrane Ingestion Service ───────────────────
-  # Cron-style service: ingests notes/emails/docs into Qdrant nightly
+  # ── Context Membrane nightly ingestion ───────────────────
+  # Reuses the server image. Drop files into ./memory/<folder> (see README).
   context-ingest:
     build:
-      context: ./context_membrane
-      dockerfile: Dockerfile
+      context: ./server
+      dockerfile: Dockerfile.jetson
     restart: unless-stopped
+    command: ["python3", "-m", "app.rag", "nightly"]
     environment:
       - VECTOR_DB_URL=http://qdrant:6333
-      - INGEST_SOURCES=${INGEST_SOURCES:-/data/notes,/data/emails}
-      - INGEST_SCHEDULE=${INGEST_SCHEDULE:-0 2 * * *}     # 2am nightly
+      - MODEL_HOST=http://ollama:11434
+      - INGEST_HOUR=${INGEST_HOUR:-2}       # 2 a.m.
     volumes:
-      - ./context_membrane/data:/data
-      - context_membrane_state:/app/state
+      - ./memory:/app/memory:ro
     depends_on:
+      ollama:
+        condition: service_healthy
       qdrant:
         condition: service_healthy
 
@@ -112,4 +112,3 @@ volumes:
   qdrant_data:
   ollama_data:
   open_webui_data:
-  context_membrane_state:

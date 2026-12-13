@@ -10,13 +10,13 @@ Sub-agents:
   schedule   → Google Calendar + cron reminders
 """
 
-from typing import Literal, Annotated
+from typing import Literal, Annotated, TypedDict
 from langgraph.graph import StateGraph, START, END
-from langgraph.prebuilt import create_react_agent
+from langgraph.graph.message import add_messages
+from langchain.agents import create_agent          # replaces langgraph.prebuilt.create_react_agent
 from langchain_ollama import ChatOllama
-from langchain_core.messages import HumanMessage, SystemMessage, AIMessage
+from langchain_core.messages import HumanMessage, SystemMessage, AnyMessage
 from langchain_core.tools import tool
-from pydantic import BaseModel
 import httpx
 import os
 
@@ -34,11 +34,12 @@ def get_llm(temperature: float = 0.1):
 
 # ── State ─────────────────────────────────────────────────────────────────────
 
-class AgentState(BaseModel):
-    messages: list
-    next_agent: str = "supervisor"
-    user_id: str = "default"
-    channel: str = "api"           # telegram, whatsapp, signal, discord, api
+class SentinelState(TypedDict, total=False):
+    messages: Annotated[list[AnyMessage], add_messages]
+    user_id: str
+    channel: str                   # telegram, whatsapp, signal, discord, api
+
+ROUTES = ("research", "chembiz", "home", "schedule")
 
 # ── Routing classifier ────────────────────────────────────────────────────────
 
@@ -52,23 +53,23 @@ Classify the user's message into exactly ONE of these routes:
 
 Respond with ONLY the route name. No explanation."""
 
-def classify_route(state: AgentState) -> Literal["research", "chembiz", "home", "schedule"]:
+def classify_route(state: SentinelState) -> Literal["research", "chembiz", "home", "schedule"]:
     """Supervisor: classifies intent and routes to the right sub-agent."""
     llm = get_llm(temperature=0.0)
-    last_message = state.messages[-1]
+    last_message = state["messages"][-1]
     content = last_message.content if hasattr(last_message, "content") else str(last_message)
 
     response = llm.invoke([
         SystemMessage(content=ROUTE_PROMPT),
         HumanMessage(content=content),
     ])
-    route = response.content.strip().lower()
+    answer = str(response.content).strip().lower()
 
-    # Fallback to research if unrecognized
-    if route not in ("research", "chembiz", "home", "schedule"):
-        route = "research"
-
-    return route
+    # Small models sometimes add words or punctuation: take the first route named.
+    for route in ROUTES:
+        if route in answer:
+            return route
+    return "research"   # fallback
 
 # ── Sub-agent tools ───────────────────────────────────────────────────────────
 
@@ -128,10 +129,10 @@ RESEARCH_SYSTEM = """You are the Research agent for Maximus-X, a private persona
 You have access to the user's personal Context Membrane (RAG over their notes/docs) and can search it.
 Be concise, accurate, and cite sources when available. Prefer RAG results over generic answers."""
 
-CHEMBIZ_SYSTEM = """You are the ChemBiz agent for Maximus-X, personal assistant to Shehan — 
-a chemical engineer, founder of ChemRich Global and ChemeNova LLC.
+CHEMBIZ_SYSTEM = """You are the ChemBiz agent for Maximus-X, personal assistant to Shehan —
+a chemical engineer, CEO of ChemRich Global and co-founder & CEO of ChemeNova.
 You have deep context on: ChemRich product catalog (Calcium Chloride, D-Limonene, IPA 99%, etc.),
-IntelliForm™ AI formulation co-pilot, NSF I-Corps, specialty chemical industry.
+the IntelliForm™ AI formulation co-pilot, and the specialty chemical industry.
 Answer business and technical questions with domain precision."""
 
 HOME_SYSTEM = """You are the Home agent for Maximus-X. You control smart home devices via Home Assistant.
@@ -141,16 +142,16 @@ SCHEDULE_SYSTEM = """You are the Schedule agent for Maximus-X. You manage calend
 Parse natural language times correctly. Confirm before creating events."""
 
 def build_research_agent():
-    return create_react_agent(get_llm(), tools=[rag_search], state_modifier=RESEARCH_SYSTEM)
+    return create_agent(get_llm(), tools=[rag_search], system_prompt=RESEARCH_SYSTEM)
 
 def build_chembiz_agent():
-    return create_react_agent(get_llm(), tools=[chembiz_context_lookup], state_modifier=CHEMBIZ_SYSTEM)
+    return create_agent(get_llm(), tools=[chembiz_context_lookup], system_prompt=CHEMBIZ_SYSTEM)
 
 def build_home_agent():
-    return create_react_agent(get_llm(), tools=[home_assistant_action], state_modifier=HOME_SYSTEM)
+    return create_agent(get_llm(), tools=[home_assistant_action], system_prompt=HOME_SYSTEM)
 
 def build_schedule_agent():
-    return create_react_agent(get_llm(), tools=[get_calendar_events, set_reminder], state_modifier=SCHEDULE_SYSTEM)
+    return create_agent(get_llm(), tools=[get_calendar_events, set_reminder], system_prompt=SCHEDULE_SYSTEM)
 
 # ── Graph assembly ─────────────────────────────────────────────────────────────
 
@@ -162,32 +163,22 @@ def build_supervisor_graph():
     home_agent = build_home_agent()
     schedule_agent = build_schedule_agent()
 
-    def run_research(state: dict):
-        result = research_agent.invoke(state)
-        return result
+    def _runner(sub_agent):
+        def run(state: SentinelState):
+            # Sub-agents only see the conversation, not routing metadata.
+            result = sub_agent.invoke({"messages": state["messages"]})
+            return {"messages": result["messages"]}
+        return run
 
-    def run_chembiz(state: dict):
-        result = chembiz_agent.invoke(state)
-        return result
+    run_research = _runner(research_agent)
+    run_chembiz = _runner(chembiz_agent)
+    run_home = _runner(home_agent)
+    run_schedule = _runner(schedule_agent)
 
-    def run_home(state: dict):
-        result = home_agent.invoke(state)
-        return result
+    def supervisor_route(state: SentinelState) -> str:
+        return classify_route(state)
 
-    def run_schedule(state: dict):
-        result = schedule_agent.invoke(state)
-        return result
-
-    def supervisor_route(state: dict) -> str:
-        # Wrap dict state into AgentState for typing
-        agent_state = AgentState(
-            messages=state["messages"],
-            user_id=state.get("user_id", "default"),
-            channel=state.get("channel", "api"),
-        )
-        return classify_route(agent_state)
-
-    builder = StateGraph(dict)
+    builder = StateGraph(SentinelState)
     builder.add_node("research", run_research)
     builder.add_node("chembiz", run_chembiz)
     builder.add_node("home", run_home)

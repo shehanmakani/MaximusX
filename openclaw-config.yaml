@@ -15,7 +15,9 @@ gateway:
 # We override OpenClaw's default LLM with our Jetson agent
 ai:
   provider: custom
-  endpoint: "http://${JETSON_IP}:8000/chat"    # Your Jetson's local IP
+  endpoint: "http://${JETSON_IP}:8000/chat"    # Jetson's Tailscale IP (= BIND_ADDR in .env)
+  headers:
+    X-Maximus-Key: "${MAXIMUS_API_KEY}"        # the agent API rejects requests without it
   # OpenClaw will POST { "message": "...", "channel": "...", "user_id": "..." }
   # and expect { "reply": "..." }
 
@@ -74,9 +76,27 @@ persona:
   timezone: "America/New_York"
 
 # ── Security ──────────────────────────────────────────────
+# OpenClaw had serious security advisories in 2026 (e.g. CVE-2026-25253,
+# malicious ClawHub skills). Keep it on the latest release and harden it.
+# Key names below follow docs.openclaw.ai (gateway security / access control /
+# sandboxing). Check them against the version you run, then run:
+#     openclaw security audit --deep
 security:
   allowed_user_ids:
     - "${YOUR_TELEGRAM_USER_ID}"       # Only respond to you
     - "${BROTHER_TELEGRAM_USER_ID}"    # Co-developer
   require_auth: true
   rotate_token_days: 30
+
+# Only allowlisted senders, in DMs and groups.
+dmPolicy: allowlist
+groupPolicy: allowlist
+
+# Run tools in a sandbox for every session (default is off).
+agents:
+  defaults:
+    sandbox:
+      mode: all
+
+# Do not install third-party ClawHub skills. Only the three skills above,
+# reviewed and pinned. Keep the gateway bound to localhost.
